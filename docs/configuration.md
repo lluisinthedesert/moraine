@@ -828,8 +828,25 @@ delegates to the unified backend; `moraine up` never manages it separately.
 | `clickhouse_version` | `v25.12.5.44-stable` | Managed ClickHouse release tag expected by this Moraine build. |
 
 Moraine's managed ClickHouse uses concurrency control with fair round-robin
-scheduling and a soft aggregate query-thread limit equal to the detected CPU
-core count. Individual repository reads do not override `max_threads`, so an
-idle query can scale up while concurrent queries share the aggregate budget.
-These defaults apply only to Moraine-managed ClickHouse; external ClickHouse
-deployments retain their administrator-defined scheduling policy.
+scheduling. To keep an accidental query amplification from exhausting a local
+workstation while allowing the v0.7.1 historical projection to complete, the
+generated profile limits one query to 32 GiB, all queries from the local default
+user to 40 GiB, one query to four threads, and one insert to two threads. The
+server admits at most 32 concurrent queries. MCP open read
+model reconciliation is additionally serialized across Moraine processes run
+by the same OS user with an OS-released global backfill lock and one lock per
+session; a crashed process cannot leave either lock permanently held. Lock
+files are private, contain no trace content, and live under
+`~/.moraine/run/mcp-open-locks-v1` (falling back to the process temporary
+directory only when `HOME` is unavailable). This is a per-user lock namespace:
+processes running as different OS users or with different `HOME` values do not
+coordinate through it and need an operator-provided single-user service
+boundary or another shared admission-control layer.
+
+These are protective managed-runtime defaults, not capacity guidance for a
+shared or remote deployment. Operators of external ClickHouse retain their
+administrator-defined scheduling policy and should set equivalent per-query,
+per-user, thread, and admission limits appropriate to that host. Raising a
+managed limit may allow unusually large local projections to finish, but it
+also increases the maximum blast radius of a regression; change one limit at a
+time and retain the cross-process locks.

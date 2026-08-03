@@ -1,14 +1,227 @@
 use super::{escape_identifier, escape_literal, ClickHouseClient};
 use anyhow::{bail, Context, Result};
+use fs2::FileExt;
 use futures_util::{stream, TryStreamExt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use url::{Host, Url};
 
 const BACKFILL_PAGE_SIZE: usize = 64;
 const REFRESH_CONCURRENCY: usize = 4;
 const MAX_UNSTABLE_REFRESH_ATTEMPTS: usize = 8;
 const MAX_PROJECTED_TEXT_SUMMARY_CHARS: usize = 65_536;
 const MAX_PROJECTED_PAYLOAD_SUMMARY_CHARS: usize = 131_071;
+const BACKFILL_LOCK_WAIT: Duration = Duration::from_secs(60 * 60);
+const SESSION_LOCK_WAIT: Duration = Duration::from_secs(15 * 60);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct ProjectionLock {
+    file: File,
+}
+
+impl Drop for ProjectionLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+fn lock_key(parts: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update((part.len() as u64).to_le_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn canonical_backend_lock_key(raw_url: &str, database: &str) -> String {
+    let endpoint = match Url::parse(raw_url) {
+        Ok(url) => {
+            let host = match url.host() {
+                Some(Host::Domain(host)) => {
+                    let host = host.trim_end_matches('.');
+                    if host.eq_ignore_ascii_case("localhost") {
+                        "local-endpoint".to_string()
+                    } else {
+                        format!("remote-domain:{host}")
+                    }
+                }
+                Some(Host::Ipv4(host)) if host.is_loopback() || host.is_unspecified() => {
+                    "local-endpoint".to_string()
+                }
+                Some(Host::Ipv6(host)) if host.is_loopback() || host.is_unspecified() => {
+                    "local-endpoint".to_string()
+                }
+                Some(Host::Ipv4(host)) => format!("remote-ipv4:{host}"),
+                Some(Host::Ipv6(host)) => format!("remote-ipv6:[{host}]"),
+                None => "missing-host".to_string(),
+            };
+            let port = url.port_or_known_default().unwrap_or(0);
+            let path = url.path().trim_end_matches('/');
+            let path = if path.is_empty() { "/" } else { path };
+            format!(
+                "{}://{host}:{port}{path}?{}",
+                url.scheme(),
+                url.query().unwrap_or_default()
+            )
+        }
+        Err(_) => format!("unparsed:{raw_url}"),
+    };
+    // ClickHouse database identifiers are case-sensitive, so retain the exact
+    // configured value instead of applying hostname-style normalization.
+    lock_key(&[&endpoint, database])
+}
+
+#[cfg(not(test))]
+fn projection_lock_root() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".moraine/run/mcp-open-locks-v1"))
+        .unwrap_or_else(|| std::env::temp_dir().join("moraine-mcp-open-locks-v1"))
+}
+
+#[cfg(test)]
+fn projection_lock_root() -> PathBuf {
+    std::env::temp_dir()
+        .canonicalize()
+        .expect("test temporary directory must be canonicalizable")
+        .join(format!(
+            "moraine-mcp-open-locks-v1-test-{}",
+            std::process::id()
+        ))
+}
+
+fn create_private_lock_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = CString::new("/").expect("filesystem root contains no NUL");
+        let mut directory = unsafe {
+            OwnedFd::from_raw_fd(libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            ))
+        };
+        if directory.as_raw_fd() < 0 {
+            return Err(std::io::Error::last_os_error()).context("failed to open filesystem root");
+        }
+
+        for component in path.components() {
+            use std::path::Component;
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            let name = CString::new(name.as_bytes()).context("lock directory contains NUL")?;
+            let parent_fd = directory.as_raw_fd();
+            let created = unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o700) } == 0;
+            if !created {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "failed to create projection lock directory {}",
+                            path.display()
+                        )
+                    });
+                }
+            }
+            let child_fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if child_fd < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "projection lock directory component is not a safe directory: {}",
+                        name.to_string_lossy()
+                    )
+                });
+            }
+            directory = unsafe { OwnedFd::from_raw_fd(child_fd) };
+        }
+
+        if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to secure projection lock directory {}",
+                    path.display()
+                )
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)?;
+    Ok(())
+}
+
+fn open_lock_file(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open projection lock {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to secure projection lock {}", path.display()))?;
+    }
+    Ok(file)
+}
+
+fn acquire_projection_lock_at(path: &Path, wait: Duration) -> Result<ProjectionLock> {
+    let parent = path
+        .parent()
+        .context("projection lock path has no parent directory")?;
+    create_private_lock_dir(parent).with_context(|| {
+        format!(
+            "failed to create projection lock directory {}",
+            parent.display()
+        )
+    })?;
+    let file = open_lock_file(path)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(ProjectionLock { file }),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out after {:.1}s waiting for projection lock {}",
+                        wait.as_secs_f64(),
+                        path.display()
+                    );
+                }
+                std::thread::sleep(LOCK_RETRY_INTERVAL.min(wait));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to acquire projection lock {}", path.display())
+                });
+            }
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct SessionHeadRow {
@@ -53,6 +266,21 @@ where
 }
 
 impl ClickHouseClient {
+    async fn acquire_projection_lock(
+        &self,
+        scope: &'static str,
+        identity: String,
+        wait: Duration,
+    ) -> Result<ProjectionLock> {
+        let backend = canonical_backend_lock_key(&self.cfg.url, &self.cfg.database);
+        let path = projection_lock_root()
+            .join(backend)
+            .join(format!("{scope}-{}.lock", lock_key(&[&identity])));
+        tokio::task::spawn_blocking(move || acquire_projection_lock_at(&path, wait))
+            .await
+            .context("projection lock task failed")?
+    }
+
     /// Rebuild complete canonical snapshots for the affected sessions and
     /// publish each session head only after its inactive children are durable.
     pub async fn refresh_mcp_open_read_model<I, S>(&self, session_ids: I) -> Result<()>
@@ -64,7 +292,7 @@ impl ClickHouseClient {
 
         stream::iter(session_ids.into_iter().map(Ok::<_, anyhow::Error>))
             .try_for_each_concurrent(REFRESH_CONCURRENCY, |session_id| async move {
-                self.refresh_mcp_open_session(&session_id).await
+                self.refresh_mcp_open_session_locked(&session_id).await
             })
             .await
     }
@@ -85,6 +313,10 @@ impl ClickHouseClient {
     where
         F: FnMut(usize),
     {
+        let _backfill_lock = self
+            .acquire_projection_lock("backfill", "global".to_string(), BACKFILL_LOCK_WAIT)
+            .await
+            .context("failed to serialize MCP open backfill")?;
         let mut refreshed_sessions = 0;
         let state = self.mcp_open_projection_state().await?;
         let historical_complete = state.as_ref().is_some_and(|state| state.ready == 1);
@@ -194,6 +426,19 @@ impl ClickHouseClient {
         self.request_text(&statement, None, Some(&self.cfg.database), false, None)
             .await?;
         Ok(())
+    }
+
+    async fn refresh_mcp_open_session_locked(&self, session_id: &str) -> Result<()> {
+        let _session_lock = self
+            .acquire_projection_lock("session", session_id.to_string(), SESSION_LOCK_WAIT)
+            .await
+            .with_context(|| {
+                format!("failed to serialize MCP open refresh for session {session_id:?}")
+            })?;
+        // Re-read source/head state while holding the lock. A process that
+        // waited behind another refresher will therefore observe and reuse the
+        // published generation instead of rebuilding it.
+        self.refresh_mcp_open_session(session_id).await
     }
 
     async fn refresh_mcp_open_session(&self, session_id: &str) -> Result<()> {
@@ -602,8 +847,36 @@ fn event_type_sql() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::projection_session_ids;
+    use super::{
+        acquire_projection_lock_at, canonical_backend_lock_key, lock_key, projection_lock_root,
+        projection_session_ids,
+    };
+    use crate::ClickHouseClient;
+    use axum::{extract::Query, extract::State, http::StatusCode, routing::post, Router};
+    use moraine_config::ClickHouseConfig;
     use std::collections::BTreeSet;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const CHILD_LOCK_PATH: &str = "MORAINE_TEST_PROJECTION_LOCK_PATH";
+    const CHILD_READY_PATH: &str = "MORAINE_TEST_PROJECTION_LOCK_READY";
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        std::env::temp_dir()
+            .canonicalize()
+            .expect("test temporary directory must be canonicalizable")
+            .join(format!("moraine-{label}-{}-{nonce}", std::process::id()))
+    }
 
     #[test]
     fn projection_session_ids_drop_only_the_empty_storage_sentinel() {
@@ -613,5 +886,330 @@ mod tests {
             ids,
             BTreeSet::from([" ".to_string(), "\u{a0}".to_string(), "session".to_string(),])
         );
+    }
+
+    #[test]
+    fn projection_lock_keys_are_stable_and_boundary_safe() {
+        assert_eq!(lock_key(&["ab", "c"]), lock_key(&["ab", "c"]));
+        assert_ne!(lock_key(&["ab", "c"]), lock_key(&["a", "bc"]));
+        assert_ne!(lock_key(&["backend-a"]), lock_key(&["backend-b"]));
+    }
+
+    #[test]
+    fn backend_lock_key_collapses_only_known_equivalent_endpoints() {
+        let local = canonical_backend_lock_key("http://localhost:8123", "moraine");
+        assert_eq!(
+            local,
+            canonical_backend_lock_key("http://127.0.0.1:8123/", "moraine")
+        );
+        assert_eq!(
+            local,
+            canonical_backend_lock_key("http://[::1]:8123///", "moraine")
+        );
+        assert_eq!(
+            local,
+            canonical_backend_lock_key("http://0.0.0.0:8123", "moraine")
+        );
+        assert_eq!(
+            local,
+            canonical_backend_lock_key("http://[::]:8123/", "moraine")
+        );
+        assert_eq!(
+            local,
+            canonical_backend_lock_key("http://localhost.:8123", "moraine")
+        );
+        assert_eq!(
+            canonical_backend_lock_key("http://example.com", "moraine"),
+            canonical_backend_lock_key("http://EXAMPLE.com:80/", "moraine")
+        );
+        assert_eq!(
+            canonical_backend_lock_key("http://example.com.:8123", "moraine"),
+            canonical_backend_lock_key("http://example.com:8123", "moraine")
+        );
+        assert_ne!(
+            local,
+            canonical_backend_lock_key("http://10.0.0.1:8123", "moraine")
+        );
+        assert_ne!(
+            canonical_backend_lock_key("http://one.example:8123", "moraine"),
+            canonical_backend_lock_key("http://two.example:8123", "moraine")
+        );
+        assert_ne!(
+            local,
+            canonical_backend_lock_key("http://localhost:8123", "Moraine")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_lock_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_test_dir("projection-lock-mode");
+        let lock_path = root.join("nested").join("session.lock");
+        let lock = acquire_projection_lock_at(&lock_path, Duration::from_secs(1))
+            .expect("create private projection lock");
+        let directory_mode = fs::metadata(lock_path.parent().expect("lock parent"))
+            .expect("projection lock directory metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(&lock_path)
+            .expect("projection lock file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(directory_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        drop(lock);
+        fs::remove_dir_all(root).expect("remove projection lock mode test directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_lock_rejects_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_dir("projection-lock-symlink");
+        fs::create_dir_all(&root).expect("create projection lock symlink test directory");
+        let target = root.join("target");
+        fs::write(&target, b"do-not-touch").expect("write symlink target");
+        let lock_path = root.join("session.lock");
+        symlink(&target, &lock_path).expect("create projection lock symlink");
+
+        let error = acquire_projection_lock_at(&lock_path, Duration::from_secs(1))
+            .expect_err("projection lock must not follow a symlink");
+        assert!(error.to_string().contains("failed to open projection lock"));
+        assert_eq!(
+            fs::read(&target).expect("read symlink target"),
+            b"do-not-touch"
+        );
+        fs::remove_dir_all(root).expect("remove projection lock symlink test directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_lock_rejects_symlinked_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_dir("projection-lock-parent-symlink");
+        let redirected = root.join("redirected");
+        fs::create_dir_all(&redirected).expect("create redirection target");
+        let linked_parent = root.join("linked-parent");
+        symlink(&redirected, &linked_parent).expect("create parent directory symlink");
+        let lock_path = linked_parent.join("nested").join("session.lock");
+
+        let error = acquire_projection_lock_at(&lock_path, Duration::from_secs(1))
+            .expect_err("projection lock must not follow a parent directory symlink");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to create projection lock directory"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            !redirected.join("nested").exists(),
+            "lock acquisition must not create files through a symlinked parent"
+        );
+        fs::remove_dir_all(root).expect("remove parent symlink test directory");
+    }
+
+    #[test]
+    fn projection_lock_child_helper() {
+        let Ok(lock_path) = std::env::var(CHILD_LOCK_PATH) else {
+            return;
+        };
+        let ready_path = PathBuf::from(
+            std::env::var(CHILD_READY_PATH).expect("child ready path must accompany lock path"),
+        );
+        let _lock =
+            acquire_projection_lock_at(PathBuf::from(lock_path).as_path(), Duration::from_secs(2))
+                .expect("child acquires projection lock");
+        fs::write(&ready_path, b"ready").expect("child records lock acquisition");
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn projection_lock_serializes_processes_and_recovers_after_crash() {
+        let root = unique_test_dir("projection-lock");
+        let lock_path = root.join("session.lock");
+        let ready_path = root.join("ready");
+        let mut child = Command::new(std::env::current_exe().expect("current test executable"))
+            .arg("--exact")
+            .arg("mcp_open_projection::tests::projection_lock_child_helper")
+            .arg("--nocapture")
+            .env(CHILD_LOCK_PATH, &lock_path)
+            .env(CHILD_READY_PATH, &ready_path)
+            .spawn()
+            .expect("spawn projection lock child");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready_path.exists(), "child did not acquire lock in time");
+
+        let blocked = acquire_projection_lock_at(&lock_path, Duration::from_millis(50));
+        assert!(blocked
+            .expect_err("second process must not enter the same projection critical section")
+            .to_string()
+            .contains("timed out"),);
+
+        child
+            .kill()
+            .expect("terminate lock holder to simulate crash");
+        child.wait().expect("reap lock holder");
+        let recovered = acquire_projection_lock_at(&lock_path, Duration::from_secs(2))
+            .expect("OS releases projection lock after holder crash");
+        drop(recovered);
+        fs::remove_dir_all(root).expect("remove projection lock test directory");
+    }
+
+    #[derive(Clone, Default)]
+    struct ProjectionMockState {
+        published: Arc<AtomicBool>,
+        event_inserts: Arc<AtomicUsize>,
+        active_state_reads: Arc<AtomicUsize>,
+        max_active_state_reads: Arc<AtomicUsize>,
+        queries: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn spawn_projection_mock(state: ProjectionMockState) -> String {
+        async fn handler(
+            State(state): State<ProjectionMockState>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> (StatusCode, String) {
+            let query = params.get("query").cloned().unwrap_or_default();
+            state
+                .queries
+                .lock()
+                .expect("projection query log")
+                .push(query.clone());
+            if query.starts_with("INSERT INTO `moraine`.mcp_open_events") {
+                state.event_inserts.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(75));
+                return (StatusCode::OK, String::new());
+            }
+            if query.starts_with("INSERT INTO `moraine`.mcp_open_sessions") {
+                state.published.store(true, Ordering::SeqCst);
+                return (StatusCode::OK, String::new());
+            }
+            if query.starts_with("INSERT INTO `moraine`.mcp_open_turns") {
+                return (StatusCode::OK, String::new());
+            }
+            if query.starts_with("INSERT INTO `moraine`.mcp_open_projection_state") {
+                return (StatusCode::OK, String::new());
+            }
+            if query.starts_with("SELECT ready, backfill_cursor") {
+                let active = state.active_state_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                state
+                    .max_active_state_reads
+                    .fetch_max(active, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(75));
+                state.active_state_reads.fetch_sub(1, Ordering::SeqCst);
+                return (
+                    StatusCode::OK,
+                    "{\"ready\":1,\"backfill_cursor\":\"\"}\n".to_string(),
+                );
+            }
+            if query.starts_with("SELECT d.session_id AS session_id") {
+                return (StatusCode::OK, String::new());
+            }
+            if query.contains("cityHash64(arraySort(groupArray") {
+                return (StatusCode::OK, "{\"source_revision\":1}\n".to_string());
+            }
+            if query.starts_with("SELECT dirty_revision") {
+                return (StatusCode::OK, "{\"dirty_revision\":1}\n".to_string());
+            }
+            if query.starts_with("SELECT slot, generation, source_revision, dirty_revision") {
+                return if state.published.load(Ordering::SeqCst) {
+                    (
+                        StatusCode::OK,
+                        "{\"slot\":0,\"generation\":42,\"source_revision\":1,\"dirty_revision\":1}\n"
+                            .to_string(),
+                    )
+                } else {
+                    (StatusCode::OK, String::new())
+                };
+            }
+            if query.contains("generateSnowflakeID()) AS source_revision") {
+                return (StatusCode::OK, "{\"source_revision\":42}\n".to_string());
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unexpected projection query: {query}"),
+            )
+        }
+
+        let app = Router::new().route("/", post(handler)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind projection mock");
+        let address = listener.local_addr().expect("projection mock address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_clients_singleflight_one_session_projection() {
+        let state = ProjectionMockState::default();
+        let url = spawn_projection_mock(state.clone()).await;
+        let alias_url = url.replacen("127.0.0.1", "localhost", 1) + "/";
+        let first_config = ClickHouseConfig {
+            url: url.clone(),
+            timeout_seconds: 5.0,
+            ..ClickHouseConfig::default()
+        };
+        let second_config = ClickHouseConfig {
+            url: alias_url,
+            ..first_config.clone()
+        };
+        let first = ClickHouseClient::new(first_config).expect("first projection client");
+        let second = ClickHouseClient::new(second_config).expect("second projection client");
+
+        let (first_result, second_result) = tokio::join!(
+            first.refresh_mcp_open_read_model(["shared-session"]),
+            second.refresh_mcp_open_read_model(["shared-session"]),
+        );
+        assert!(
+            first_result.is_ok() && second_result.is_ok(),
+            "projection results: {first_result:?}, {second_result:?}; queries: {:#?}",
+            state.queries.lock().expect("projection query log")
+        );
+        assert_eq!(state.event_inserts.load(Ordering::SeqCst), 1);
+
+        let backend = canonical_backend_lock_key(&url, "moraine");
+        let _ = fs::remove_dir_all(projection_lock_root().join(backend));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_backfills_are_host_serialized() {
+        let state = ProjectionMockState::default();
+        let url = spawn_projection_mock(state.clone()).await;
+        let alias_url = url.replacen("127.0.0.1", "localhost", 1) + "/";
+        let first_config = ClickHouseConfig {
+            url: url.clone(),
+            timeout_seconds: 5.0,
+            ..ClickHouseConfig::default()
+        };
+        let second_config = ClickHouseConfig {
+            url: alias_url,
+            ..first_config.clone()
+        };
+        let first = ClickHouseClient::new(first_config).expect("first backfill client");
+        let second = ClickHouseClient::new(second_config).expect("second backfill client");
+
+        let (first_result, second_result) = tokio::join!(
+            first.backfill_mcp_open_read_model(),
+            second.backfill_mcp_open_read_model(),
+        );
+        first_result.expect("first backfill");
+        second_result.expect("second backfill");
+        assert_eq!(state.max_active_state_reads.load(Ordering::SeqCst), 1);
+
+        let backend = canonical_backend_lock_key(&url, "moraine");
+        let _ = fs::remove_dir_all(projection_lock_root().join(backend));
     }
 }

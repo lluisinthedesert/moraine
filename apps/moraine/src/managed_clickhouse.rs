@@ -2143,11 +2143,40 @@ mod tests {
             1
         );
         assert_eq!(
+            rendered_users
+                .matches("<max_memory_usage>34359738368</max_memory_usage>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rendered_users
+                .matches("<max_memory_usage_for_user>42949672960</max_memory_usage_for_user>",)
+                .count(),
+            1
+        );
+        assert_eq!(
+            rendered_users
+                .matches("<max_threads>4</max_threads>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rendered_users
+                .matches("<max_insert_threads>2</max_insert_threads>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rendered_config
+                .matches("<max_concurrent_queries>32</max_concurrent_queries>")
+                .count(),
+            1
+        );
+        assert_eq!(
             rendered_config.matches("<console>false</console>").count(),
             1
         );
         assert!(!rendered_config.contains("<max_thread_pool_size>"));
-        assert!(!rendered_users.contains("<max_threads>"));
         let _ = fs::remove_dir_all(root);
     }
 
